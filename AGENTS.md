@@ -180,6 +180,8 @@ confirmation.
 ### Always
 
 - Run syntax and focused functional checks before reporting completion.
+- Push to `origin`, which is GitHub. `gitee` is a read-only mirror and
+  never receives direct pushes.
 - Keep generated data, caches, predictions, results and local config out
   of Git.
 - Review `git status` and remove only temporary files created by the
