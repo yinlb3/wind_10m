@@ -4,12 +4,12 @@
 Dataset adapter selection.
 
 Founded in 2026-11-23
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
-from wind10m.dataset.base import DatasetAdapter
-from wind10m.dataset.npy_csv import NpyCsvAdapter
+from core.dataset.base import DatasetAdapter
+from core.dataset.npy_csv import NpyCsvAdapter
 
 ADAPTERS = {'npy_csv': NpyCsvAdapter}
 

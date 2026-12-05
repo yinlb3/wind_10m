@@ -7,7 +7,7 @@ This compatibility entry point uses the generic adapter and cache estimator.
 It does not create or modify files.
 
 Founded in 2026-11-23
-Modified in 2026-11-23
+Modified in 2026-12-05
 @author: yinlb
 """
 
@@ -16,9 +16,9 @@ import pathlib
 import typing
 
 from src import workflow
-from wind10m.cache import estimate_sizes, format_size
-from wind10m.config import load_config
-from wind10m.dataset import create_adapter
+from core.cache import estimate_sizes, format_size
+from core.config import load_config
+from core.dataset import create_adapter
 
 
 def parse_args() -> argparse.Namespace:

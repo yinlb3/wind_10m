@@ -8,7 +8,7 @@ CONFIG="${1:-config/datasets/2411.yaml}"
 
 run() {
     echo "==> $*"
-    "$PYTHON" -m wind10m --config "$CONFIG" "$@"
+    "$PYTHON" -m core --config "$CONFIG" "$@"
 }
 
 run estimate-cache

@@ -4,7 +4,7 @@
 Adapter for per-station NPY factors and hourly CSV observations.
 
 Founded in 2026-11-23
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
@@ -12,7 +12,7 @@ import pathlib
 import typing
 
 from src import workflow
-from wind10m.dataset.base import DatasetAdapter
+from core.dataset.base import DatasetAdapter
 
 
 class NpyCsvAdapter(DatasetAdapter):

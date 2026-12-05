@@ -9,7 +9,7 @@ statistics (year, month, lead time, hour of day, station, wind direction),
 and writes the results as CSV files.
 
 Founded in 2026-10-29
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from src import workflow
-from wind10m.memory import station_block_size
+from core.memory import station_block_size
 
 MODELS = ('ECMWF-IFS', 'PDFM', 'MLR', 'LightGBM-A', 'LightGBM-B')
 FILE_NAMES = {

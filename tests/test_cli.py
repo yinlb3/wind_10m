@@ -4,10 +4,11 @@
 End-to-end checks for the unified command dispatcher.
 
 Founded in 2026-11-23
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
+import importlib
 import pathlib
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import unittest
 
 import yaml
 
-from wind10m.config import load_config
+from core.config import load_config
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -27,7 +28,7 @@ class CliTest(unittest.TestCase):
     def run_cli(self, *args: str) -> subprocess.CompletedProcess:
         """Run one CLI command and capture text output."""
         return subprocess.run(
-            [sys.executable, '-m', 'wind10m', *args],
+            [sys.executable, '-m', 'core', *args],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -66,6 +67,17 @@ class CliTest(unittest.TestCase):
             '2 stations x 3 samples x 4 hours; 5 features', result.stdout
         )
         self.assertIn('Configured cache.mode: obs', result.stdout)
+
+    def test_experiment_modules(self) -> None:
+        """All optional experiments must import from their package."""
+        names = (
+            'experiment_common', 'coverage_experiment', 'model_experiments',
+            'angle_ablation', 'robustness_experiment', 'ots_experiment',
+        )
+        for name in names:
+            with self.subTest(module=name):
+                module = importlib.import_module('experiments.' + name)
+                self.assertIsNotNone(module)
 
 
 if __name__ == '__main__':

@@ -47,7 +47,7 @@ Station_Id_C, Datetime, PRE_1h, WIN_D_Avg_10mi, WIN_S_Avg_10mi
 
 Station IDs are derived from filenames, and NWP and observation files are matched
 by ID. The reference lead-time layout, 31-column factor layout, and special
-missing-value codes are documented in `docs/guide_cn.md`.
+missing-value codes are documented in `docs/guide.md`.
 
 ### Local configuration
 
@@ -114,7 +114,7 @@ Large outputs (predictions and optional caches) live outside the repository
 under a local data root; only the small tables and figures stay in `docs/`.
 
 Metric definitions, common-sample rules, and verified reference values are in
-`docs/guide_cn.md`.
+`docs/guide.md`.
 
 ## Observation download
 
@@ -133,11 +133,15 @@ python download_obs.py --station-info /path/to/stations.csv \
   --batch-size 30 /path/to/sta 20160101 20261111
 ```
 
+Real downloads require the local `~/.nmcdev/config.ini` credentials file.
+The client is loaded only for an actual request, so offline workflows and
+synthetic tests do not need this file.
+
 The downloader uses serial requests and half-year slices. Running the same
 command again resumes from `.download_state.json` without repeating completed
 station slices. Failures do not remove temporary files; only an explicit
 `--restart` resets an incomplete job. Stations without observations receive a
-header-only CSV. State and logging details are in `docs/guide_cn.md`.
+header-only CSV. State and logging details are in `docs/guide.md`.
 
 ## Cache configuration
 
@@ -183,7 +187,15 @@ python benchmark_schemes.py
 
 # 3–240 h wind forecasts at 3-hour intervals
 python predict_product.py
+
+# Optional unified OTS speed correction (scheme 1 only)
+python -m experiments.ots_experiment
 ```
+
+Scheme 2 reads each station once and writes resumable lead-major blocks,
+rather than rescanning every station for every lead. Use `--work-dir` for
+checkpoints, `--result-dir` for isolated tables, and `--lead-workers` to
+bound its outer parallelism.
 
 The extensions have passed small-sample checks but have no final full-run
 results. The deployment product interpolates after 72 h; both the extension schemes
@@ -200,7 +212,7 @@ points, data adaptation, caches, and download failure recovery.
 
 ## Documentation
 
-- `docs/guide_cn.md`: reference data, reproduction results, caches, downloads,
+- `docs/guide.md`: reference data, reproduction results, caches, downloads,
   and extension parameters.
 - `AGENTS.md`: development rules, verification requirements, and safety boundaries.
 
@@ -213,7 +225,7 @@ conda environment.
 bash reproduce.sh                    # Linux and macOS
 ```
 
-On Windows, run the same `python -m wind10m ...` commands with the same
+On Windows, run the same `python -m core ...` commands with the same
 interpreter.
 
 ## Citation and license
@@ -222,7 +234,8 @@ This code is released under the MIT License (see `LICENSE`).
 
 Accompanying manuscript:
 
-> 基于LightGBM和角度编码策略的风速风向短期预报方法
+> Short-Term Wind Speed and Direction Forecasting Based on LightGBM and
+> Angle-Encoding Strategies
 
 Figures 1–5 are produced by `plot.py` from the verification tables written by
 `verify.py`. Citation metadata is in `CITATION.cff`.
@@ -230,4 +243,4 @@ Figures 1–5 are produced by `plot.py` from the verification tables written by
 - Author: yinlb
 - Email: yinlb3@foxmail.com
 
-Last updated: 2026-11-24
+Last updated: 2026-12-05

@@ -4,7 +4,7 @@
 Unified command dispatcher for the configurable wind workflow.
 
 Founded in 2026-11-23
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
@@ -36,7 +36,7 @@ def parse_args(
 ) -> argparse.Namespace:
     """Parse global configuration options and one workflow command."""
     parser = argparse.ArgumentParser(
-        prog='python -m wind10m',
+        prog='python -m core',
         description='Run the configurable 10 m wind correction workflow',
     )
     parser.add_argument(

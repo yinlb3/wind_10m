@@ -122,6 +122,9 @@ python download_obs.py --station-info /path/to/stations.csv \
   --batch-size 30 /path/to/sta 20160101 20261111
 ```
 
+真实下载需要本机 `~/.nmcdev/config.ini` 凭据文件；只有实际请求时才加载
+第三方客户端，离线流程和合成测试不依赖该文件。
+
 下载器采用串行请求和半年切片。再次执行相同命令可从
 `.download_state.json` 恢复，不重复已完成的时间片。失败不会删除临时文件；
 只有显式指定 `--restart` 才重置未完成任务。整段无观测的站输出表头空 CSV。
@@ -170,7 +173,14 @@ python benchmark_schemes.py
 
 # 3–240 h、逐 3 h 风预报产品
 python predict_product.py
+
+# 可选 OTS 风速订正（仅方案一）
+python -m experiments.ots_experiment
 ```
+
+方案二使用按站一次读取、按时效落盘的可续跑缓存，避免逐时效重复扫描
+站点。可用 `--work-dir` 指定检查点目录、`--result-dir` 隔离输出，并用
+`--lead-workers` 控制方案二外层并行。
 
 扩展代码已通过小样本检查，但尚未形成全量正式结果。十天产品在 72 h 后
 使用线性插值；四方案与产品都还需要在 80 时次网格上全量运行。
@@ -196,7 +206,7 @@ python -m unittest discover -s tests -v
 bash reproduce.sh                    # Linux 与 macOS
 ```
 
-Windows 下用同一解释器逐条执行 `reproduce.sh` 中的 `python -m wind10m ...` 命令。
+Windows 下用同一解释器逐条执行 `reproduce.sh` 中的 `python -m core ...` 命令。
 
 ## 引用与许可
 
@@ -211,4 +221,4 @@ Windows 下用同一解释器逐条执行 `reproduce.sh` 中的 `python -m wind1
 - 作者：yinlb
 - 邮箱：yinlb3@foxmail.com
 
-最后更新：2026-11-24
+最后更新：2026-12-05

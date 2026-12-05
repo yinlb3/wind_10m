@@ -9,7 +9,7 @@ observations, interpolates the 3-hourly factors to hourly values inside the
 evaluation window and encodes wind direction as (speed, sin, cos).
 
 Founded in 2026-10-29
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
@@ -20,9 +20,9 @@ import typing
 import numpy as np
 import pandas as pd
 
-from wind10m.cache import CACHE_FULL_KEYS, CACHE_MODES, CACHE_OBS_KEYS
-from wind10m.config import deep_merge
-from wind10m.config import load_config as load_workflow_config
+from core.cache import CACHE_FULL_KEYS, CACHE_MODES, CACHE_OBS_KEYS
+from core.config import deep_merge
+from core.config import load_config as load_workflow_config
 
 CONFIG_NAME = 'datasets/2411.yaml'
 LOCAL_NAME = 'config.2411.local.yaml'

@@ -10,7 +10,7 @@ batches continue. Stations are finalized independently after all their slices
 complete; stations without any observations receive a header-only CSV.
 
 Founded in 2026-07-29
-Modified in 2026-11-23
+Modified in 2026-11-30
 @author: yinlb
 """
 
@@ -29,7 +29,19 @@ from logging.handlers import RotatingFileHandler
 import arrow
 import pandas as pd
 from meteva import base as meb
-from nmc_met_io import retrieve_cmadaas as rc
+
+
+class _LazyCMADaaS:
+    """Load the credentials-dependent client only for a real API call."""
+
+    @staticmethod
+    def cmadaas_obs_by_time_range_and_id(*args, **kwargs):
+        """Delegate one request to the lazily imported client."""
+        from nmc_met_io import retrieve_cmadaas as client
+        return client.cmadaas_obs_by_time_range_and_id(*args, **kwargs)
+
+
+rc = _LazyCMADaaS()
 
 try:
     from tqdm import tqdm

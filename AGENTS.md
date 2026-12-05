@@ -8,23 +8,20 @@ description: Configurable ECMWF 10 m wind forecast correction workflow.
 > Maintain a reusable workflow. The station dataset is a validated
 > reference example, not the project's purpose or a station-count limit.
 
-## 1. Scope and status
+## 1. Scope
 
 Wind-10m cleans station observations, aligns NWP features, trains correction
 models, and writes predictions, verification tables, and figures. The reference
 implementation includes LightGBM angle/vector variants and ECMWF-IFS, PDFM,
 and MLR baselines.
 
-- Reference data: 2019–2024, 2233 usable stations, 2187 after QC.
-- Completed: six-fold predictions, common-sample tables 4/5, figures 1–5.
-- Pending: old-result comparison for deeper refactoring, full four-scheme
-  results, and full deployment products.
+Reference data: 2019–2024, 2233 usable stations, 2187 after QC.
 
 ## 2. Current structure
 
 ```text
-wind10m/
-  cli.py                    Unified python -m wind10m dispatcher
+core/
+  cli.py                    Unified python -m core dispatcher
   config.py                 Generic + dataset + local YAML loading
   cache.py                  Cache constants and pure size estimates
   memory.py                 Available-RAM probe and station-block sizing
@@ -44,11 +41,13 @@ train.py               Six-fold, five-model reference training
 verify.py              Common-sample and grouped verification
 compute_mi.py          Mutual-information matrix
 plot.py                Result figures
-benchmark_schemes.py        Four-scheme comparison, tables 6/7
-predict_product.py            deployment wind product
+benchmark_schemes.py        Four-scheme comparison with resumable lead caches
+experiments/               Optional isolated experiments and shared checkpoints
+predict_product.py          Deployment wind product
 download_obs.py             Optional standalone observation downloader
-tests/                      Synthetic configuration/CLI/adapter/cache tests
-docs/guide_cn.md             Reference data, results, extensions, status
+tests/                      Synthetic configuration/CLI/adapter/cache/experiment tests
+docs/guide.md              Technical conventions
+docs/guide_cn.md           Chinese translation of the technical reference
 LICENSE                     MIT license
 CITATION.cff                Citation metadata for the accompanying paper
 environment.yml             Conda environment; pins live in requirements.txt
@@ -94,15 +93,15 @@ The evaluation grid is declared by the dataset YAML (`lead.grid_start`,
 steps. Changing the grid is a dataset change, not a run-time switch.
 
 ```bash
-python -m wind10m --config config/datasets/2411.yaml \
+python -m core --config config/datasets/2411.yaml \
   estimate-cache --stations 2233
-python -m wind10m --config config/datasets/2411.yaml qc
+python -m core --config config/datasets/2411.yaml qc
 # Optional: set cache.mode to obs or full first
-python -m wind10m --config config/datasets/2411.yaml cache
-python -m wind10m --config config/datasets/2411.yaml train
-python -m wind10m --config config/datasets/2411.yaml verify
-python -m wind10m --config config/datasets/2411.yaml mi
-python -m wind10m --config config/datasets/2411.yaml plot
+python -m core --config config/datasets/2411.yaml cache
+python -m core --config config/datasets/2411.yaml train
+python -m core --config config/datasets/2411.yaml verify
+python -m core --config config/datasets/2411.yaml mi
+python -m core --config config/datasets/2411.yaml plot
 ```
 
 Omitting `--config` selects the reference dataset. Existing root scripts remain
@@ -125,8 +124,9 @@ The four-scheme comparison and the deployment product use the same dataset
 grid and write into the configured prediction and result directories.
 
 ```bash
-python -m wind10m --config config/datasets/2411.yaml benchmark
-python -m wind10m --config config/datasets/2411.yaml product
+python -m core --config config/datasets/2411.yaml benchmark
+python -m core --config config/datasets/2411.yaml product
+python -m experiments.ots_experiment
 ```
 
 No limiting arguments means all configured stations and folds. `build-cache`
@@ -172,8 +172,11 @@ confirmation.
 - Persist data, caches, labels, and predictions as float32. LightGBM Sequence
   rows may be float64 only at the library interface.
 - Never hardcode private paths.
+- Use functional names for files and subfolders; do not repeat the project
+  name or close variants.
 - Update `Modified` dates in edited Python file headers.
-- Keep both READMEs, this guide, and `docs/guide_cn.md` synchronized.
+- Write documentation in English first and keep Chinese translations in
+  matching `_cn.md` files; keep both README and guide versions synchronized.
 
 ## 7. Git and safety boundaries
 
@@ -200,16 +203,4 @@ confirmation.
 - Treat smoke outputs or estimated metrics as final results.
 - Reintroduce retired legacy workflows into user-facing documentation.
 
-## 8. Pending work
-
-- `download_obs.py` imports `nmc_met_io` at module level, so importing it (or
-  the download tests) fails when `~/.nmcdev/config.ini` is missing; move the
-  import into the request path and document the credentials file.
-- Small real CMADaaS requests and targeted replay of the previous empty slice.
-- Before public release: complete old-result and one-fold validation, then
-  audit Git history for private content.
-- Migration of training, schemes, and evaluation internals after equivalence.
-- Additional adapters for other raw layouts, including yearly arrays.
-- Full four-scheme and deployment runs with independent later-lead verification.
-
-**Last Updated**: 2026-11-24
+**Last Updated**: 2026-12-05

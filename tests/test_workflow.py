@@ -4,7 +4,7 @@
 Small real-data-path checks using one temporary station.
 
 Founded in 2026-11-23
-Modified in 2026-11-24
+Modified in 2026-12-05
 @author: yinlb
 """
 
@@ -24,9 +24,9 @@ import build_cache as builder
 import cache_size
 import qc_stations as qc
 from src import workflow
-from wind10m.cache import estimate_sizes
-from wind10m.config import load_config
-from wind10m.dataset import NpyCsvAdapter, create_adapter
+from core.cache import estimate_sizes
+from core.config import load_config
+from core.dataset import NpyCsvAdapter, create_adapter
 
 
 class WorkflowTest(unittest.TestCase):

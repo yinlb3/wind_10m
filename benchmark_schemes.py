@@ -6,19 +6,20 @@ Compare the four modelling schemes of the paper (tables 6 and 7).
 Scheme 1 (unified) trains one model on every station and lead time, scheme 2
 (by lead time) one model per lead time, scheme 3 (by station) one model per
 station, and scheme 4 (by station and lead time) one model per station and
-lead time. Schemes 1 and 2 stream the full feature matrix through
-``lightgbm.Sequence`` and retain only the one-dimensional labels.
+lead time. Scheme 1 may stream through ``lightgbm.Sequence``; scheme 2 uses
+one resumable station-to-lead disk rearrangement instead of whole-fold RAM
+preloading or repeated per-lead scans of every station.
 
 Founded in 2026-11-04
-Modified in 2026-11-20
+Modified in 2026-12-05
 @author: yinlb
 """
 
 import argparse
+import hashlib
 import os
 import pathlib
 import shutil
-import tempfile
 import time
 import typing
 from concurrent.futures import ProcessPoolExecutor
@@ -30,6 +31,7 @@ import pandas as pd
 from src import workflow
 from train import fit_lgb, process_station, sc_to_ds
 from verify import ScoreAcc, write_text
+from experiments import experiment_common as common
 
 SCHEMES = ('unified', 'lead', 'station', 'station_lead')
 PROGRESS_EVERY = 100
@@ -412,14 +414,234 @@ def load_eval_matrix(
     }
 
 
-def _lead_task(task: tuple) -> tuple:
-    """
-    Fit and score the lead-time models of one slot chunk.
+class LeadCache:
+    """Persistent station-to-lead rearrangement with byte-level resume."""
 
-    Every slot is stored in its own pair of arrays by the parent process, so
-    a worker reads only the slots it owns instead of scanning the whole fold.
-    Rows are station-major inside one slot, which is also the order the model
-    is trained on.
+    def __init__(
+        self, cache_dir: pathlib.Path, cfg: dict, year: int,
+        station_ids: typing.Sequence[str], n_feature: int,
+    ) -> None:
+        """Open or resume one fold's lead cache."""
+        self.cache_dir = pathlib.Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg = cfg
+        self.year = int(year)
+        self.station_ids = list(station_ids)
+        self.n_feature = int(n_feature)
+        self.n_slot = len(workflow.target_hours(cfg))
+        self.train, self.test = fold_rows(cfg, year)
+        self.counts = {
+            'train': [0] * self.n_slot,
+            'test': [0] * self.n_slot,
+        }
+        self.next_station = 0
+        self.offsets = {}
+        self.handles = {}
+        self.signature = {
+            'year': self.year,
+            'stations': self.station_ids,
+            'n_feature': self.n_feature,
+            'n_slot': self.n_slot,
+            'train': self.train.tolist(),
+            'test': self.test.tolist(),
+        }
+        manifest_path = self.cache_dir / 'manifest.json'
+        progress_path = self.cache_dir / 'progress.json'
+        if manifest_path.exists():
+            manifest = common.read_json(manifest_path)
+            if manifest['signature'] != self.signature:
+                raise ValueError('Lead-cache identity does not match this run')
+            if manifest.get('complete'):
+                self.next_station = len(self.station_ids)
+                self.counts = manifest['counts']
+                return
+        progress = (
+            common.read_json(progress_path) if progress_path.exists()
+            else {'next_station': 0, 'offsets': {}, 'counts': self.counts}
+        )
+        self.next_station = int(progress['next_station'])
+        self.offsets = {
+            key: int(value) for key, value in progress['offsets'].items()
+        }
+        self.counts = {
+            key: [int(item) for item in value]
+            for key, value in progress['counts'].items()
+        }
+        for path in self.cache_dir.glob('*.dat'):
+            with open(path, 'r+b') as handle:
+                handle.truncate(self.offsets.get(path.name, 0))
+        if not manifest_path.exists():
+            common.atomic_json(manifest_path, {
+                'signature': self.signature,
+                'counts': self.counts,
+                'complete': False,
+            })
+        if not progress_path.exists():
+            common.atomic_json(progress_path, progress)
+
+    def _handle(self, name: str):
+        """Open one raw float32 file at its checkpointed append offset."""
+        if name not in self.handles:
+            path = self.cache_dir / name
+            mode = 'r+b' if path.exists() else 'wb'
+            handle = open(path, mode)
+            handle.seek(self.offsets.get(name, 0))
+            self.handles[name] = handle
+        return self.handles[name]
+
+    def _write(self, kind: str, slot: int, values: np.ndarray) -> None:
+        """Append one C-order float32 block to a lead array."""
+        if values.shape[0] == 0:
+            return
+        name = '{0}_{1}.dat'.format(kind, slot)
+        array = np.asarray(values, dtype=np.float32, order='C')
+        handle = self._handle(name)
+        handle.write(array.tobytes(order='C'))
+        self.offsets[name] = handle.tell()
+
+    def append_station(
+        self, station: str, arrays: typing.Optional[dict]
+    ) -> None:
+        """Append one station exactly once, distributing rows by lead."""
+        expected = self.station_ids[self.next_station]
+        if station != expected:
+            raise ValueError(
+                'Lead-cache station order mismatch: {0} != {1}'.format(
+                    station, expected
+                )
+            )
+        if arrays is not None:
+            x_train = arrays['x'][self.train]
+            y_train = arrays['y'][self.train]
+            x_test = arrays['x'][self.test]
+            dir_test = arrays['dir'][self.test]
+            spd_test = arrays['spd'][self.test]
+            for slot in range(self.n_slot):
+                x_tr = x_train[:, slot]
+                y_tr = y_train[:, slot]
+                keep = (
+                    (~np.isnan(x_tr).any(axis=1))
+                    & (~np.isnan(y_tr).any(axis=1))
+                )
+                self._write('train_x', slot, x_tr[keep])
+                self._write('train_y', slot, y_tr[keep])
+                self.counts['train'][slot] += int(keep.sum())
+
+                x_te = x_test[:, slot]
+                keep_test = ~np.isnan(x_te).any(axis=1)
+                self._write('test_x', slot, x_te[keep_test])
+                self._write('test_dir', slot, dir_test[:, slot][keep_test])
+                self._write('test_spd', slot, spd_test[:, slot][keep_test])
+                self.counts['test'][slot] += int(keep_test.sum())
+        self.next_station += 1
+
+    def checkpoint(self) -> None:
+        """Flush data and record the next station and byte offsets."""
+        for handle in self.handles.values():
+            handle.flush()
+            os.fsync(handle.fileno())
+        common.atomic_json(self.cache_dir / 'progress.json', {
+            'next_station': self.next_station,
+            'offsets': self.offsets,
+            'counts': self.counts,
+        })
+
+    def finish(self) -> None:
+        """Mark the rearranged cache complete with final row counts."""
+        self.checkpoint()
+        common.atomic_json(self.cache_dir / 'manifest.json', {
+            'signature': self.signature,
+            'counts': self.counts,
+            'complete': True,
+        })
+
+    def close(self) -> None:
+        """Flush and close all raw array handles."""
+        for handle in self.handles.values():
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+        self.handles.clear()
+
+
+def build_lead_cache(
+    station_ids: typing.Sequence[str], cfg: dict, year: int,
+    cache_dir: pathlib.Path, progress_every: int = 10,
+) -> dict:
+    """Build or resume one fold's lead-major cache with one station pass."""
+    manifest_path = cache_dir / 'manifest.json'
+    if manifest_path.exists():
+        manifest = common.read_json(manifest_path)
+        if manifest.get('complete'):
+            if manifest['signature']['stations'] != list(station_ids):
+                raise ValueError('Lead-cache station list mismatch')
+            return manifest
+    n_feature = len(workflow.factor_columns(cfg)[0])
+    writer = LeadCache(cache_dir, cfg, year, station_ids, n_feature)
+    begin = time.time()
+    try:
+        while writer.next_station < len(station_ids):
+            index = writer.next_station
+            station = station_ids[index]
+            writer.append_station(station, workflow.load_arrays(station, cfg))
+            if (index + 1) % progress_every == 0:
+                writer.checkpoint()
+            completed = index + 1
+            if completed % progress_every == 0 or completed == len(station_ids):
+                elapsed = time.time() - begin
+                remaining = len(station_ids) - completed
+                eta = elapsed / max(completed, 1) * remaining / 60
+                print(
+                    '  lead cache {0}/{1}; ETA {2:.1f} min'.format(
+                        completed, len(station_ids), eta
+                    ),
+                    flush=True,
+                )
+        writer.finish()
+    finally:
+        writer.close()
+    return common.read_json(manifest_path)
+
+
+def _memmap_lead(
+    cache_dir: pathlib.Path, kind: str, slot: int, rows: int, columns: int,
+) -> np.ndarray:
+    """Open one completed raw lead array without copying it into RAM."""
+    if rows == 0:
+        return np.empty((0, columns), dtype=np.float32)
+    path = cache_dir / '{0}_{1}.dat'.format(kind, slot)
+    return np.memmap(
+        path, dtype=np.float32, mode='r', shape=(rows, columns)
+    )
+
+
+def open_lead_arrays(cache_dir: pathlib.Path, slot: int) -> dict:
+    """Open the train/test arrays belonging to exactly one lead slot."""
+    manifest = common.read_json(cache_dir / 'manifest.json')
+    if not manifest.get('complete'):
+        raise ValueError('Lead cache is not complete')
+    n_feature = int(manifest['signature']['n_feature'])
+    train_rows = int(manifest['counts']['train'][slot])
+    test_rows = int(manifest['counts']['test'][slot])
+    return {
+        'train_x': _memmap_lead(
+            cache_dir, 'train_x', slot, train_rows, n_feature
+        ),
+        'train_y': _memmap_lead(cache_dir, 'train_y', slot, train_rows, 3),
+        'test_x': _memmap_lead(
+            cache_dir, 'test_x', slot, test_rows, n_feature
+        ),
+        'test_dir': _memmap_lead(
+            cache_dir, 'test_dir', slot, test_rows, 1
+        ).reshape(-1),
+        'test_spd': _memmap_lead(
+            cache_dir, 'test_spd', slot, test_rows, 1
+        ).reshape(-1),
+    }
+
+
+def _lead_task(task: tuple) -> tuple:
+    """Fit and score only unfinished leads in one slot chunk.
 
     Args:
         task: (stations, cfg, year, slots, marker, n_jobs, cache_dir).
@@ -428,48 +650,48 @@ def _lead_task(task: tuple) -> tuple:
         tuple: Overall accumulator and {slot: accumulator}.
     """
     station_ids, cfg, year, slots, marker, n_jobs, cache_dir = task
-    train, test = fold_rows(cfg, year)
+    del station_ids, year
     cfg_one = _with_jobs(cfg, n_jobs)
     params = lgb_params(cfg_one)
     total = ScoreAcc(marker)
     per_slot = {}
     for slot in slots:
-        features = np.load(
-            str(cache_dir / 'train_x_{0}.npy'.format(slot)),
-            mmap_mode='r',
-        )
-        labels = np.load(
-            str(cache_dir / 'train_y_{0}.npy'.format(slot)),
-            mmap_mode='r',
-        )
-        if features.shape[0] < 100:
-            per_slot[slot] = ScoreAcc(marker)
+        checkpoint = cache_dir / 'slot_{0}.json'.format(slot)
+        if checkpoint.exists():
+            payload = common.read_json(checkpoint)
+            slot_acc = common.acc_from_dict(payload['acc'])
+            total.merge(slot_acc)
+            per_slot[slot] = slot_acc
             continue
-        matrix = np.asarray(features, dtype=np.float32)
-        models = list()
-        for target in range(3):
-            dataset = lgbm.Dataset(
-                matrix, label=np.asarray(labels[:, target]), params=params,
-                free_raw_data=False,
-            )
-            models.append(lgbm.train(params, dataset))
-        test_x = np.load(
-            str(cache_dir / 'test_x_{0}.npy'.format(slot)), mmap_mode='r'
-        )
-        test_dir = np.load(
-            str(cache_dir / 'test_dir_{0}.npy'.format(slot)), mmap_mode='r'
-        )
-        test_spd = np.load(
-            str(cache_dir / 'test_spd_{0}.npy'.format(slot)), mmap_mode='r'
-        )
-        pred = predict_sc(models, np.asarray(test_x), marker)
+        begin = time.time()
+        arrays = open_lead_arrays(cache_dir, slot)
+        features = arrays['train_x']
+        labels = arrays['train_y']
         slot_acc = ScoreAcc(marker)
-        slot_acc.add(
-            np.asarray(test_dir), np.asarray(test_spd),
-            pred[..., 0], pred[..., 1],
-        )
+        if features.shape[0] >= 100:
+            models = list()
+            for target in range(3):
+                dataset = lgbm.Dataset(
+                    features, label=np.asarray(labels[:, target]),
+                    params=params, free_raw_data=False,
+                )
+                models.append(lgbm.train(params, dataset))
+                del dataset
+            pred = predict_sc(models, arrays['test_x'], marker)
+            slot_acc.add(
+                arrays['test_dir'], arrays['test_spd'],
+                pred[..., 0], pred[..., 1],
+            )
+        common.atomic_json(checkpoint, {'acc': common.acc_to_dict(slot_acc)})
         total.merge(slot_acc)
         per_slot[slot] = slot_acc
+        print(
+            '    lead {0} done in {1:.1f} s'.format(
+                slot + 1, time.time() - begin
+            ),
+            flush=True,
+        )
+        del arrays, features, labels
     return total, per_slot
 
 
@@ -793,12 +1015,22 @@ def run_lead_matrix(
     return total, per_slot
 
 
+def lead_cache_path(
+    work_dir: pathlib.Path, cfg: dict,
+    station_ids: typing.Sequence[str], year: int,
+) -> pathlib.Path:
+    """Return a cache path unique to the grid, stations, and held-out year."""
+    identity = workflow.cache_descriptor(cfg) + '\n' + '\n'.join(station_ids)
+    digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
+    return pathlib.Path(work_dir) / 'lead_{0}_{1}'.format(year, digest)
+
+
 def run_lead_parallel(
     station_ids: typing.Sequence[str], cfg: dict, year: int, marker: float,
-    n_total: int,
+    n_total: int, work_dir: typing.Optional[pathlib.Path] = None,
+    lead_workers: int = 0,
 ) -> typing.Tuple[ScoreAcc, list]:
-    """
-    Run scheme 2 with two workers over the lead-time slots.
+    """Run scheme 2 after one resumable station-to-lead disk rearrangement.
 
     Args:
         station_ids: Stations of the fold.
@@ -806,48 +1038,45 @@ def run_lead_parallel(
         year: Held-out year.
         marker: Calm-wind direction marker.
         n_total: Total thread budget.
+        work_dir: Persistent lead-cache root.
+        lead_workers: Outer lead workers (0 uses the total thread budget).
 
     Returns:
         typing.Tuple[ScoreAcc, list]: Overall and per-slot accumulators.
     """
     n_slot = len(workflow.target_hours(cfg))
-    outer = max(1, min(n_total, n_slot))
+    outer = max(1, min(lead_workers or n_total, n_slot))
     inner = max(1, n_total // outer)
-    train, test = fold_rows(cfg, year)
+    if work_dir is None:
+        work_dir = workflow.pred_root(cfg).parent / 'benchmark_work'
+    cache = lead_cache_path(work_dir, cfg, station_ids, year)
+    print('  lead cache: {0}'.format(cache), flush=True)
+    begin = time.time()
+    build_lead_cache(station_ids, cfg, year, cache)
+    prepare_seconds = time.time() - begin
+    begin = time.time()
     slots = list(range(n_slot))
     chunks = _split(slots, outer)
-    with tempfile.TemporaryDirectory() as temp:
-        cache = pathlib.Path(temp)
-        # One pass over the stations, then split by lead time so that every
-        # worker reads only its own slots.
-        train_matrix = load_matrix(station_ids, cfg, train, slots)
-        test_matrix = load_eval_matrix(station_ids, cfg, test, slots)
-        for slot in slots:
-            keep = train_matrix['slot'] == slot
-            np.save(cache / 'train_x_{0}.npy'.format(slot),
-                    train_matrix['x'][keep])
-            np.save(cache / 'train_y_{0}.npy'.format(slot),
-                    train_matrix['y'][keep])
-            keep = test_matrix['slot'] == slot
-            np.save(cache / 'test_x_{0}.npy'.format(slot),
-                    test_matrix['x'][keep])
-            np.save(cache / 'test_dir_{0}.npy'.format(slot),
-                    test_matrix['dir'][keep])
-            np.save(cache / 'test_spd_{0}.npy'.format(slot),
-                    test_matrix['spd'][keep])
-        del train_matrix, test_matrix
-        tasks = [
-            (station_ids, cfg, year, chunk, marker, inner, cache)
-            for chunk in chunks
-        ]
-        with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
-            results = list(pool.map(_lead_task, tasks))
+    tasks = [
+        (station_ids, cfg, year, chunk, marker, inner, cache)
+        for chunk in chunks
+    ]
+    with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+        results = list(pool.map(_lead_task, tasks))
     total = ScoreAcc(marker)
     per_slot = [None] * n_slot
     for acc, slot_results in results:
         total.merge(acc)
         for slot, slot_acc in slot_results.items():
             per_slot[slot] = slot_acc
+    if any(acc is None for acc in per_slot):
+        raise RuntimeError('At least one lead has no score checkpoint')
+    common.atomic_json(cache / 'timing.json', {
+        'prepare_seconds': prepare_seconds,
+        'train_score_seconds': time.time() - begin,
+        'outer': outer,
+        'inner': inner,
+    })
     return total, per_slot
 
 
@@ -911,6 +1140,26 @@ def run_site_lead(
     return total, per_slot
 
 
+def read_fold_checkpoint(
+    path: pathlib.Path, scheme: str, year: int,
+    station_ids: typing.Sequence[str], n_slot: int,
+) -> dict:
+    """Read a fold checkpoint only when its run identity matches exactly."""
+    payload = common.read_json(path)
+    expected = {
+        'scheme': scheme,
+        'year': int(year),
+        'stations': list(station_ids),
+        'n_slot': int(n_slot),
+    }
+    for key, value in expected.items():
+        if payload.get(key) != value:
+            raise ValueError(
+                'Fold checkpoint {0} mismatch for {1}'.format(path, key)
+            )
+    return payload
+
+
 def main(
     schemes: typing.Sequence[str] = SCHEMES,
     limit: int = 0,
@@ -919,6 +1168,10 @@ def main(
     cores: int = 0,
     no_stream: bool = False,
     seed: int = 42,
+    result_dir: typing.Optional[str] = None,
+    work_dir: typing.Optional[str] = None,
+    lead_workers: int = 0,
+    keep_lead_cache: bool = False,
 ) -> None:
     """
     Run the selected schemes and write tables 6 and 7.
@@ -936,6 +1189,10 @@ def main(
         cores: Override of the thread budget (0 uses the configuration).
         no_stream: Preload the matrix instead of streaming.
         seed: Random seed used for the station sampling.
+        result_dir: Isolated table directory (None uses configured tables).
+        work_dir: Persistent checkpoint/cache directory.
+        lead_workers: Outer workers for scheme 2 (0 uses all threads).
+        keep_lead_cache: Retain caches after durable fold checkpoints.
     """
     unknown = [name for name in schemes if name not in SCHEMES]
     if unknown:
@@ -985,9 +1242,17 @@ def main(
         flush=True,
     )
     marker = float(cfg['obs']['calm_marker'])
-    result_dir = workflow.result_root(cfg)
-    table_dir = result_dir / 'tables'
+    table_dir = (
+        pathlib.Path(result_dir) if result_dir
+        else workflow.result_root(cfg) / 'tables'
+    )
+    work_root = (
+        pathlib.Path(work_dir) if work_dir
+        else workflow.pred_root(cfg).parent / 'benchmark_work'
+    )
+    checkpoint_dir = work_root / 'folds'
     table_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     rows = list()
     lead_rows = list()
@@ -996,43 +1261,87 @@ def main(
     minutes = {scheme: 0.0 for scheme in schemes}
     for scheme in schemes:
         for year in year_list:
-            begin = time.time()
-            print(
-                'Scheme {0}  year {1}  stations {2}'.format(
-                    scheme, year, len(station_ids)
-                ),
-                flush=True,
-            )
+            checkpoint = checkpoint_dir / '{0}_{1}.json'.format(scheme, year)
             per_slot = None
-            if scheme == 'unified':
-                if stream:
-                    acc = run_unified(
+            if checkpoint.exists():
+                payload = read_fold_checkpoint(
+                    checkpoint, scheme, year, station_ids, n_slot
+                )
+                acc = common.acc_from_dict(payload['acc'])
+                elapsed = float(payload['minutes'])
+                scores = payload['scores']
+                if payload['per_slot'] is not None:
+                    per_slot = [
+                        common.acc_from_dict(item)
+                        for item in payload['per_slot']
+                    ]
+                print(
+                    'Resume {0} {1}: fold checkpoint is complete'.format(
+                        scheme, year
+                    ),
+                    flush=True,
+                )
+            else:
+                begin = time.time()
+                print(
+                    'Scheme {0}  year {1}  stations {2}'.format(
+                        scheme, year, len(station_ids)
+                    ),
+                    flush=True,
+                )
+                if scheme == 'unified':
+                    if stream:
+                        acc = run_unified(
+                            station_ids, cfg, year, marker, n_total
+                        )
+                    else:
+                        acc = run_unified_matrix(
+                            station_ids, cfg, year, marker, n_total
+                        )
+                elif scheme == 'lead':
+                    acc, per_slot = run_lead_parallel(
+                        station_ids, cfg, year, marker, n_total,
+                        work_dir=work_root, lead_workers=lead_workers,
+                    )
+                elif scheme == 'station':
+                    acc = run_station_parallel(
                         station_ids, cfg, year, marker, n_total
                     )
                 else:
-                    acc = run_unified_matrix(
+                    acc, per_slot = run_site_lead(
                         station_ids, cfg, year, marker, n_total
                     )
-            elif scheme == 'lead':
-                acc, per_slot = run_lead_parallel(
-                    station_ids, cfg, year, marker, n_total
-                )
-            elif scheme == 'station':
-                acc = run_station_parallel(
-                    station_ids, cfg, year, marker, n_total
-                )
-            else:
-                acc, per_slot = run_site_lead(
-                    station_ids, cfg, year, marker, n_total
-                )
+                elapsed = (time.time() - begin) / 60.0
+                scores = acc.result()
+                scores['scheme'] = scheme
+                scores['year'] = year
+                scores['n_stations'] = len(station_ids)
+                scores['minutes'] = round(elapsed, 1)
+                common.atomic_json(checkpoint, {
+                    'scheme': scheme,
+                    'year': year,
+                    'stations': station_ids,
+                    'n_slot': n_slot,
+                    'scores': scores,
+                    'minutes': elapsed,
+                    'acc': common.acc_to_dict(acc),
+                    'per_slot': (
+                        None if per_slot is None else [
+                            common.acc_to_dict(item) for item in per_slot
+                        ]
+                    ),
+                })
+                if scheme == 'lead' and not keep_lead_cache:
+                    cache = lead_cache_path(
+                        work_root, cfg, station_ids, year
+                    )
+                    try:
+                        shutil.rmtree(cache)
+                    except OSError as exc:
+                        print('  cache cleanup deferred: {0}'.format(exc),
+                              flush=True)
             total_acc[scheme].merge(acc)
-            elapsed = (time.time() - begin) / 60.0
             minutes[scheme] += elapsed
-            scores = acc.result()
-            scores['scheme'] = scheme
-            scores['year'] = year
-            scores['n_stations'] = len(station_ids)
-            scores['minutes'] = round(elapsed, 1)
             rows.append(scores)
             if per_slot is not None:
                 for slot, slot_acc in enumerate(per_slot, 1):
@@ -1101,7 +1410,7 @@ def main(
             'Table 7 pooled scores by lead index', index=False,
         )
     n_slot = len(workflow.target_hours(cfg))
-    lead_outer = max(1, min(n_total, n_slot))
+    lead_outer = max(1, min(lead_workers or n_total, n_slot))
     meta = (
         'cores={0}  n_total={1}\n'.format(os.cpu_count(), n_total)
         + 'unified: inner={0} outer=1\n'.format(n_total)
@@ -1155,6 +1464,22 @@ if __name__ == '__main__':
         '--no-stream', action='store_true',
         help='preload the matrix instead of streaming (needs large RAM)',
     )
+    parser.add_argument(
+        '--result-dir', type=str, default='',
+        help='isolated table directory (default: configured result tables)',
+    )
+    parser.add_argument(
+        '--work-dir', type=str, default='',
+        help='persistent checkpoint and lead-cache directory',
+    )
+    parser.add_argument(
+        '--lead-workers', type=int, default=0,
+        help='outer workers for scheme 2 (0 uses the total thread budget)',
+    )
+    parser.add_argument(
+        '--keep-lead-cache', action='store_true',
+        help='retain completed lead caches after their fold checkpoints',
+    )
     args = parser.parse_args()
     main(
         schemes=[item.strip() for item in args.schemes.split(',') if item],
@@ -1166,5 +1491,9 @@ if __name__ == '__main__':
         cores=args.cores,
         no_stream=args.no_stream,
         seed=args.seed,
+        result_dir=args.result_dir or None,
+        work_dir=args.work_dir or None,
+        lead_workers=args.lead_workers,
+        keep_lead_cache=args.keep_lead_cache,
     )
 
